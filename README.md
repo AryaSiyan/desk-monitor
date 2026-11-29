@@ -1,5 +1,7 @@
 # Desk Monitor 1.0
-Linux desktop monitor, benchmark and movable X11 overlay. Made to be extremely light, Tested on a 4gb ram HP Pavilion G6 from a decade ago, using only 70~ MB of ram. Run `/usr/bin/python3 deskmonitor.py --install` for a per-user install, or double-click the Debian package for a system install. Requires Python 3, Tk, and X11 for the global shortcut. Intel GPU counters can use intel-gpu-tools when accessible.
+Linux desktop monitor, benchmark and movable X11 overlay. Made to be extremely light, Tested on a 4gb ram HP Pavilion G6 from a decade ago, using only 70~ MB of ram.
+
+Run `/usr/bin/python3 deskmonitor.py --install` for a per-user install, or double-click the Debian package for a system install. Requires Python 3, Tk, and X11 for the global shortcut. Intel GPU counters can use intel-gpu-tools when accessible.
 
 **[Download Desk Monitor 1.0 for Linux Mint (.deb)](https://github.com/AryaSiyan/desk-monitor/releases/download/v1.0/desk-monitor_1.0_all.deb)**
 
