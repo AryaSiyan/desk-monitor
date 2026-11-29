@@ -11,4 +11,8 @@ Processes groups by executable or script when available. Group metrics are summe
 
 The self-test runs in a graphical Linux session with `/usr/bin/python3 deskmonitor.py --self-test`. The monitor only starts workloads you explicitly select.
 
+**[Download Desk Monitor 1.0 for Linux Mint (.deb)](https://github.com/AryaSiyan/desk-monitor/releases/download/v1.0/desk-monitor_1.0_all.deb)**
+
+Double-click the downloaded file to install it, then open **Desk Monitor** from the applications menu.
+
 Credits : ChatGPT Plus
