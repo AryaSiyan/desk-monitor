@@ -10,3 +10,5 @@ The Python versions target desktop Linux, with standard procfs/sysfs. Mint/Ubunt
 Processes groups by executable or script when available. Group metrics are summed; shared memory can count more than once in RSS. Expand a group to act on one process. Kill sends SIGKILL and can discard unsaved work.
 
 The self-test runs in a graphical Linux session with `/usr/bin/python3 deskmonitor.py --self-test`. The monitor only starts workloads you explicitly select.
+
+Credits : ChatGPT Plus
