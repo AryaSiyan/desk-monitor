@@ -1,5 +1,5 @@
 # Desk Monitor 1.0
-Linux desktop monitor, benchmark and movable X11 overlay. Run `/usr/bin/python3 deskmonitor.py --install` for a per-user install, or double-click the Debian package for a system install. Requires Python 3, Tk, and X11 for the global shortcut. Intel GPU counters can use intel-gpu-tools when accessible.
+Linux desktop monitor, benchmark and movable X11 overlay. Made to be extremely light, Tested on a 4gb ram HP Pavilion G6 from a decade ago, using only 70~ MB of ram. Run `/usr/bin/python3 deskmonitor.py --install` for a per-user install, or double-click the Debian package for a system install. Requires Python 3, Tk, and X11 for the global shortcut. Intel GPU counters can use intel-gpu-tools when accessible.
 
 Use Monitoring to choose metrics, drag the overlay, and change the global shortcut (Ctrl+Shift+F9). Choose Game FPS and an active MangoHud CSV to display the most recent logged game FPS. Configure an output_folder in MangoHud and start logging in your game. Choose the new file for each log session. The desktop overlay follows the monitor refresh interval. Compositor stacking can differ for exclusive fullscreen games.
 
@@ -14,5 +14,9 @@ The self-test runs in a graphical Linux session with `/usr/bin/python3 deskmonit
 **[Download Desk Monitor 1.0 for Linux Mint (.deb)](https://github.com/AryaSiyan/desk-monitor/releases/download/v1.0/desk-monitor_1.0_all.deb)**
 
 Double-click the downloaded file to install it, then open **Desk Monitor** from the applications menu.
+
+<img width="863" height="597" alt="image" src="https://github.com/user-attachments/assets/a9a3dddb-46ae-43d5-a730-9b6c1cc52c55" />
+
+<img width="865" height="598" alt="image" src="https://github.com/user-attachments/assets/6bd1694f-4908-4cb3-bf97-519af59db89a" />
 
 Credits : ChatGPT Plus
