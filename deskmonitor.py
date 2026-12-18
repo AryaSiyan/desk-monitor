@@ -9,7 +9,6 @@ import configparser
 import re
 import tempfile
 from collections import deque
-import hashlib
 import json
 import os
 import queue
@@ -31,16 +30,27 @@ CORES = len(os.sched_getaffinity(0))
 
 def read(path):
     try:
-        return Path(path).read_text(errors="replace").strip()
+        with open(path, encoding="utf-8", errors="replace") as source:
+            return source.read().strip()
     except OSError:
         return ""
 
-def memory():
+def memory_info():
+    """One consistent snapshot for the overview, overlay and benchmark."""
     fields = {}
+    needed = {"MemTotal:", "MemAvailable:", "Cached:", "Buffers:", "Committed_AS:",
+              "Shmem:", "SwapTotal:", "SwapFree:"}
     for line in read("/proc/meminfo").splitlines():
-        key, value = line.split(":", 1)
-        fields[key] = int(value.split()[0]) * 1024
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in needed and parts[1].isdigit():
+            fields[parts[0][:-1]] = int(parts[1]) * 1024
+    return fields
+
+
+def memory():
+    fields = memory_info()
     return fields.get("MemTotal", 0), fields.get("MemAvailable", 0)
+
 
 def cpu_sample():
     with open("/proc/stat") as f:
@@ -63,26 +73,37 @@ def temperature(paths):
     return max(map(int,values))/1000 if values and all(v.isdigit() and 0 < int(v) < 150000 for v in values) else None
 
 def disk_bytes(directory):
-    fields = dict(line.split(": ", 1) for line in read(directory + "/io").splitlines() if ": " in line)
     try:
-        return int(fields["read_bytes"]) + int(fields["write_bytes"])
-    except (KeyError, ValueError):
+        with open(directory + "/io", "rb", buffering=0) as source:
+            data = source.read(2048)
+        counts = [int(line.partition(b":")[2]) for line in data.splitlines()
+                  if line.startswith((b"read_bytes:", b"write_bytes:"))]
+        return sum(counts) if len(counts) == 2 else None
+    except (OSError, ValueError):
         return None
+
 
 def process_sample():
     records = {}
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit():
             continue
-        raw = read(entry.path + "/stat")
-        end = raw.rfind(")")
-        fields = raw[end+2:].split()
-        if end < 0 or len(fields) < 22:
+        try:
+            with open(entry.path + "/stat", "rb", buffering=0) as source:
+                raw = source.read(8192)
+            name, sep, rest = raw.rpartition(b")")
+            fields = rest.split(None, 22)
+            if not sep or len(fields) < 22:
+                continue
+            pid = int(entry.name)
+            records[pid] = (name.partition(b"(")[2].decode(errors="replace"),
+                            int(fields[19]), int(fields[11]) + int(fields[12]),
+                            int(fields[21]) * PAGE, disk_bytes(entry.path))
+        except (OSError, ValueError):
+            # Processes can exit or become inaccessible between reads.
             continue
-        pid = int(entry.name)
-        records[pid] = (raw[raw.find("(")+1:end], int(fields[19]),
-                        int(fields[11])+int(fields[12]), int(fields[21])*PAGE, disk_bytes(entry.path))
     return records
+
 
 PANELS = ("CPU usage", "Memory", "CPU temperature", "Graphics", "Storage · home volume",
           "Physical disk activity", "Network", "Swap")
@@ -295,10 +316,14 @@ class IntelMeter:
                     self.failed = self.detail = "Unsupported Intel GPU counter output."
                 break
             self.buf = self.buf[end:]
-            engines = obj.get("engines", {}) if isinstance(obj, dict) else {}
-            render = next((v.get("busy") for k,v in engines.items() if "render" in k.lower()), None)
-            self.percent=render if isinstance(render,(int,float)) else None
-            self.detail = f"Render engine {render:.0f}%" if isinstance(render,(int,float)) else "Render counter unavailable"
+            engines = obj.get("engines") if isinstance(obj, dict) else None
+            if not isinstance(engines, dict):
+                engines = {}
+            readings = [v.get("busy") for k,v in engines.items()
+                        if isinstance(v,dict) and ("render" in k.lower() or k.lower().startswith("rcs"))]
+            valid = [v for v in readings if type(v) in (int,float) and 0<=v<=100]
+            self.percent = max(valid, default=None)
+            self.detail = "Render counter unavailable" if self.percent is None else f"Render engine {self.percent:.0f}%"
 
     def stop(self):
         if self.fd is not None:
@@ -319,13 +344,14 @@ class IntelMeter:
         self.detail = ""
         self.percent = None
 
-def workload(kind, size, duty, deadline, stop, results):
+def workload(kind, size, duty, deadline, stop, results, cpu_block=None):
     count = 0
     error = ""
     try:
         if kind == "CPU":
+            import hashlib
             chunk = 8 if duty == 1 else 1
-            block = bytearray(b"\xa5") * (chunk * MiB)
+            block = cpu_block if cpu_block is not None else b"\xa5" * (chunk * MiB)
         else:
             src = memoryview(bytearray(size//2))
             dst = memoryview(bytearray(size//2))
@@ -601,7 +627,11 @@ class BackgroundRead:
             self.next=now+(self.period if result[1] is not None else 30)
         if not self.pending and now>=self.next:
             self.pending=True
-            threading.Thread(target=self.run,daemon=True).start()
+            try:
+                threading.Thread(target=self.run,daemon=True).start()
+            except RuntimeError:
+                self.pending=False
+                self.next=now+30
         return result
 
     def run(self):
@@ -703,6 +733,23 @@ class TcpRates:
                 rates[pid]=rates.get(pid,0)+max(0,count-self.previous[key])/(stamp-self.when)/1024
         self.previous,self.when,self.rates=current,stamp,rates
 
+def render_icons(paths):
+    """Decode one batch, then release the vector rendering libraries on exit."""
+    try:
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf, GLib
+    except (ImportError, ValueError):
+        return
+    for path in paths:
+        try:
+            pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(path,18,18,True)
+            ok, data = pix.save_to_bufferv("png",[],[])
+            print(base64.b64encode(data).decode("ascii") if ok else "")
+        except (GLib.Error, OSError, ValueError, RuntimeError):
+            print("")
+
+
 class RowIcons:
     def __init__(self,root):
         self.root=root
@@ -710,6 +757,10 @@ class RowIcons:
         self.names=None
         self.dirs=[]
         self.icon_files={}
+        self.negative=set()
+        self.pending = {}
+        self.decoding = False
+        self.completed = queue.SimpleQueue()
         self.fallback=tk.PhotoImage(master=root,width=18,height=18)
         for color,box in (("#68899a",(2,3,16,15)),("#c7d8de",(4,6,14,12)),("#68899a",(6,8,12,10))):
             self.fallback.put(color,to=box)
@@ -730,41 +781,97 @@ class RowIcons:
                     for d in (base/"icons"/theme/size/"apps",base/"icons"/theme/"apps"/size.split("x")[0]):
                         if d.is_dir():self.dirs.append(d)
             self.dirs.append(base/"pixmaps")
+        # Keep one compact name index instead of retaining a Path for every
+        # icon installed on the desktop. Prefer small PNGs Tk can read itself.
         for directory in self.dirs:
-            if not directory.is_dir(): continue
-            for path in directory.iterdir():
-                if path.suffix.lower() in (".png",".svg",".xpm"):
-                    self.icon_files.setdefault(path.stem,path)
-
-    def get(self,label,hint=None):
-        if self.names is None:self.index()
-        name=hint or self.names.get(label.casefold(),label.lower())
-        if name in self.images:return self.images[name]
-        img=self.fallback
-        paths=([Path(name)] if os.path.isabs(name) else
-               [self.icon_files[name]] if name in self.icon_files else [])
-        for path in paths:
-            if not path.is_file():continue
             try:
-                import gi
-                gi.require_version("GdkPixbuf","2.0")
-                from gi.repository import GdkPixbuf
-                pix=GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path),18,18,True)
-                ok,data=pix.save_to_bufferv("png",[],[])
-                if ok:img=tk.PhotoImage(master=self.root,data=base64.b64encode(data))
-                break
-            except (ImportError,ValueError,RuntimeError,tk.TclError):
-                try:
-                    source=tk.PhotoImage(master=self.root,file=str(path))
-                    img=source.subsample(max(1,(max(source.width(),source.height())+17)//18))
-                    break
-                except tk.TclError:pass
-            except Exception:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        stem, ext = os.path.splitext(entry.name)
+                        if ext.lower() in (".png", ".svg", ".xpm"):
+                            self.icon_files.setdefault(stem, entry.path)
+            except OSError:
                 continue
-        if label in ("deskmonitor.py","desk-monitor"):
-            img=self.own_icon
-        self.images[name]=img
-        return img
+
+    def get(self, label, hint=None):
+        if label in ("Desk Monitor", "deskmonitor.py", "desk-monitor"):
+            return self.own_icon
+        if self.names is None:
+            self.index()
+        name = hint or self.names.get(label.casefold(), label.lower())
+        path = name if os.path.isabs(name) else self.icon_files.get(name)
+        if path in self.images:
+            return self.images[path]
+        if not path or path in self.negative:
+            return self.fallback
+        try:
+            image = self.load_icon(path)
+        except (OSError, ImportError, ValueError, RuntimeError, tk.TclError):
+            if len(self.negative) >= 256:
+                self.negative.clear()
+            self.negative.add(path)
+            return self.fallback
+        self.images[path] = image
+        return image
+
+    def load_icon(self, path):
+        if path.lower().endswith(".png"):
+            with open(path, "rb") as source:
+                header = source.read(24)
+            if header.startswith(b"\x89PNG\r\n\x1a\n") and len(header) == 24:
+                size = max(int.from_bytes(header[16:20], "big"), int.from_bytes(header[20:24], "big"))
+                if 0 < size <= 256:
+                    source_image = tk.PhotoImage(master=self.root, file=path)
+                    return source_image if size <= 18 else source_image.subsample((size+17)//18)
+        # Update the same Tk image when the SVG/XPM batch is ready. The
+        # process list remains usable while disk or decoder work is pending.
+        image = self.fallback.copy()
+        self.pending[path] = image
+        if not self.decoding:
+            self.decoding = True
+            self.root.after_idle(self.start_batch)
+        return image
+
+    def start_batch(self):
+        batch = list(self.pending)[:64]
+        targets = [self.pending.pop(path) for path in batch]
+        worker = threading.Thread(target=self.decode_batch, args=(batch,), daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            self.pending.clear()
+            self.decoding = False
+            return
+        self.root.after(60, self.finish_batch, targets)
+
+    def decode_batch(self, paths):
+        lines = []
+        try:
+            result = subprocess.run([sys.executable, __file__, "--render-icons", *paths],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+            if result.returncode == 0:
+                lines = result.stdout.splitlines()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            self.completed.put(lines)
+
+    def finish_batch(self, targets):
+        try:
+            lines = self.completed.get_nowait()
+        except queue.Empty:
+            self.root.after(60, self.finish_batch, targets)
+            return
+        for image, data in zip(targets, lines):
+            if data:
+                try:
+                    image.configure(data=data)
+                except tk.TclError:
+                    pass
+        if self.pending:
+            self.start_batch()
+        else:
+            self.decoding = False
 
 
 class Monitor:
@@ -776,7 +883,6 @@ class Monitor:
         root.geometry("860x570")
         root.minsize(620, 430)
         style = ttk.Style()
-        style.configure("Metric.TLabel", font=("Sans", 15, "bold"))
         style.configure("Treeview", rowheight=27)
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill="both", expand=True, padx=10, pady=10)
@@ -787,10 +893,13 @@ class Monitor:
         self.samples = {}
         self.overlay=None
         self.metrics = {}
+        self.mem_fields = {}
         self.graphs = {}
         cpuinfo = read("/proc/cpuinfo")
         model = next((x.split(":",1)[1].strip() for x in cpuinfo.splitlines() if x.startswith("model name")), "CPU")
         self.model=model
+        self.rig_caption = tk.StringVar()
+        self.ram_total = memory()[0]
         self.build_performance()
         self.row_icons=RowIcons(root)
         self.row_icons.own_icon=self.app_icon.subsample(14)
@@ -805,11 +914,12 @@ class Monitor:
         bar.pack(fill="x", pady=(0,8))
         ttk.Label(bar,text="Filter by name").pack(side="left")
         ttk.Entry(bar,textvariable=self.search,width=22).pack(side="left",padx=8)
-        ttk.Label(self.procs,text="CPU is per core. Network shows visible TCP send + receive rates. A dash means no measured rate.").pack(anchor="w")
+        ttk.Label(self.procs,style="Muted.TLabel",text="CPU is per core. Network covers visible TCP traffic. A dash means no reading.").pack(anchor="w",pady=(0,7))
         table = ttk.Frame(self.procs)
         table.pack(fill="both",expand=True)
         self.tree = ttk.Treeview(table,columns=("cpu","ram","disk","net"),show="tree headings")
-        self.tree_nodes=set()
+        self.tree_nodes={}
+        self.tree_order={}
         self.identities={}
         self.tree.bind("<Button-3>",self.process_menu)
         scroll = ttk.Scrollbar(table,command=self.tree.yview)
@@ -820,7 +930,7 @@ class Monitor:
         self.headings = ("Name","CPU %","RAM MiB","Disk KiB/s","Net KiB/s")
         for i,(key,label) in enumerate(zip(("#0","cpu","ram","disk","net"),self.headings)):
             self.tree.heading(key,text=label,command=lambda i=i:self.sort(i))
-            self.tree.column(key,width=240 if i==0 else 82,anchor="w" if i==0 else "e")
+            self.tree.column(key,width=230 if i==0 else 92,anchor="w" if i==0 else "e")
         self.tree.bind("<Motion>", self.hover)
         self.tree.bind("<Leave>",lambda e:self.headers())
         self.headers()
@@ -877,17 +987,23 @@ class Monitor:
         self.detail_var=tk.StringVar()
         header=ttk.Frame(area)
         header.grid(sticky="ew")
-        ttk.Label(header,textvariable=self.title_var,font=("Sans",23)).pack(side="left")
+        ttk.Label(header,textvariable=self.title_var,font=("Sans",21)).pack(side="left")
         self.gpu_picker=ttk.Combobox(header,width=19,state="readonly")
         self.gpu_picker.bind("<<ComboboxSelected>>",self.switch_gpu)
-        ttk.Label(area,textvariable=self.summary_var,wraplength=450).grid(sticky="w",pady=(2,8))
+        ttk.Label(area,textvariable=self.summary_var,style="Reading.TLabel",wraplength=500).grid(sticky="w",pady=(2,8))
         self.big=tk.Canvas(area,width=210,height=175,highlightthickness=0)
         self.big.grid(row=2,column=0,sticky="nsew")
         self.big.bind("<Configure>",lambda e:self.draw_performance() if self.chart_colors else None)
-        ttk.Label(area,text="60 seconds",font=("Sans",9)).grid(sticky="w",pady=(3,10))
-        self.composition=tk.Canvas(area,height=14,highlightthickness=0)
+        self.time_axis(area).grid(sticky="ew",pady=(3,10))
+        self.composition=tk.Canvas(area,height=9,highlightthickness=0)
         self.composition.grid(sticky="ew",pady=(0,6))
         ttk.Label(area,textvariable=self.detail_var,justify="left",wraplength=525).grid(sticky="nw")
+
+    def time_axis(self, parent):
+        axis = ttk.Frame(parent)
+        for text, side in (("60 seconds ago","left"),("Now","right")):
+            ttk.Label(axis,text=text,style="Muted.TLabel",font=("Sans",9)).pack(side=side)
+        return axis
 
     def short(self,name):
         return {"CPU usage":"CPU","Physical disk activity":"Disk activity","Storage · home volume":"Storage","Graphics":"GPU"}.get(name,name)
@@ -913,51 +1029,89 @@ class Monitor:
         palette=self.chart_colors
         chart=self.big
         w,h=chart.winfo_width(),chart.winfo_height()
-        if key=="Graphics" and len(self.adapters)>1:
+        wants_picker = key=="Graphics" and len(self.adapters)>1
+        if wants_picker and not self.gpu_picker.winfo_manager():
             self.gpu_picker.pack(side="right")
-        else:
+        elif not wants_picker and self.gpu_picker.winfo_manager():
             self.gpu_picker.pack_forget()
-        self.title_var.set(self.short(key))
-        self.summary_var.set(self.metrics[key].get().replace("\n","   "))
         details,maximum,unit,ratio=self.detail_data.get(key,("Waiting for a sample",100,"%",None))
-        self.detail_var.set(details)
-        self.composition.grid_remove()
-        if key=="Memory" and ratio is not None:
-            self.composition.grid()
-            self.composition.delete("all")
-            self.composition.create_rectangle(0,0,w*ratio,14,fill=palette["line"],outline="")
+        for variable, value in ((self.title_var,self.short(key)),
+                                (self.summary_var,self.metrics[key].get().replace("\n","   ")),
+                                (self.detail_var,details)):
+            if variable.get() != value:
+                variable.set(value)
+        if key == "Memory" and ratio is not None:
+            if not self.composition.winfo_manager():
+                self.composition.grid()
+            if not self.composition.find_all():
+                self.composition.create_rectangle(0,0,w*ratio,9,fill=palette["line"],outline="",tags="used")
+            else:
+                self.composition.coords("used",0,0,w*ratio,9)
+                self.composition.itemconfigure("used",fill=palette["line"])
+        elif self.composition.winfo_manager():
+            self.composition.grid_remove()
+        chart.resource = key
         self.draw_timeline(chart,self.history60[key],maximum,unit)
 
-    def draw_timeline(self,chart,samples,maximum,unit):
-        palette=self.chart_colors
-        chart.delete("all")
-        w,h=chart.winfo_width(),chart.winfo_height()
-        if w<40 or h<20:return
-        right=w-2;top=19;bottom=h-2
-        chart.configure(bg=palette["card"])
-        chart.create_text(right,0,anchor="ne",text=rate(maximum) if unit=="B/s" else f"{maximum:.2f} {unit}" if unit=="GiB" else f"{maximum:g} {unit}",fill=palette["ink"])
-        for i in range(11):
-            x=1+(right-1)*i/10
-            chart.create_line(x,top,x,bottom,fill=palette["grid"])
-        for i in range(6):
-            y=top+(bottom-top)*i/5
-            chart.create_line(1,y,right,y,fill=palette["grid"])
-        now=time.monotonic()
-        points=[]
+    def draw_timeline(self, chart, samples, maximum, unit):
+        palette = self.chart_colors
+        width, height = chart.winfo_width(), chart.winfo_height()
+        if width < 40 or height < 25:
+            return
+        right, top, bottom = width-2, 20, height-2
+        line, fill = self.traces.get(chart.resource, (palette["line"],palette["fill"]))
+        geometry = (width,height,palette["card"])
+        if getattr(chart,"grid_key",None) != geometry:
+            chart.grid_key = geometry
+            chart.delete("all")
+            chart.configure(bg=palette["card"])
+            for i in range(1, 12):
+                x = 1 + (right-1)*i/12
+                chart.create_line(x,top,x,bottom,fill=palette["grid"])
+            for i in range(1,5):
+                y = top+(bottom-top)*i/5
+                chart.create_line(1,y,right,y,fill=palette["grid"])
+            chart.create_rectangle(1,top,right,bottom,outline=palette["edge"],tags="frame")
+            chart.create_text(right,0,anchor="ne",fill=palette["ink"],tags="maximum")
+            chart.create_text(right-5,bottom-2,anchor="se",fill=palette["ink"],tags="zero",text="0")
+            chart.scale_text = None
+        if unit=="B/s":
+            scale = rate(maximum)
+        elif unit=="GiB":
+            scale = f"{maximum:.2f} GiB"
+        else:
+            scale = f"{maximum:g} {unit}"
+        if scale != chart.scale_text:
+            chart.itemconfigure("maximum",text=scale)
+            chart.scale_text = scale
+
+        chart.delete("sample")
+        now = time.monotonic()
+        points = []
         def segment():
             if len(points)>=4:
-                chart.create_polygon(points[0],bottom,*points,points[-2],bottom,fill=palette["fill"],outline="")
-                chart.create_line(*points,fill=palette["line"],width=2)
+                chart.create_polygon(points[0],bottom,*points,points[-2],bottom,fill=fill,
+                                     outline="",tags="sample")
+                chart.create_line(*points,fill=line,width=2,tags="sample")
             elif points:
-                x,y=points;chart.create_oval(x-2,y-2,x+2,y+2,fill=palette["line"],outline="")
-        for stamp,value in samples:
-            if stamp<now-60:continue
+                x,y=points
+                chart.create_oval(x-2,y-2,x+2,y+2,fill=line,outline="",tags="sample")
+            points.clear()
+        previous = None
+        for stamp, value in samples:
+            if stamp < now-60:
+                continue
+            if previous is not None and stamp-previous > max(2, self.period * 2.5):
+                segment()
+            previous = stamp
             if value is None:
-                segment();points=[];continue
-            points.extend((right-(now-stamp)*(right-1)/60,bottom-(bottom-top)*min(1,max(0,value/max(1,maximum)))))
+                segment()
+                continue
+            ratio = min(1,max(0,value/maximum)) if maximum else 0
+            points.extend((right-(now-stamp)*(right-1)/60,bottom-(bottom-top)*ratio))
         segment()
-        chart.create_rectangle(1,top,right,bottom,outline=palette["edge"])
-        chart.create_text(right-4,bottom-2,anchor="se",text="0",fill=palette["ink"])
+        chart.tag_raise("frame")
+        chart.tag_raise("zero")
 
     def build_extra(self):
         self.config_path = CONFIG/"desk-monitor/settings.json"
@@ -984,9 +1138,15 @@ class Monitor:
         if not isinstance(visible,list):
             visible=PANELS[:6]
         self.panels={k:tk.BooleanVar(value=k in visible) for k in PANELS}
-        self.gpu_enabled.set(prefs.get("intel",False))
-        self.mini=tk.BooleanVar(value=prefs.get("minimized",False))
-        self.close_min=tk.BooleanVar(value=prefs.get("close_min",False))
+        self.preferred_gpu = prefs.get("gpu_device", "")
+        for index, (_, _, busy, _) in enumerate(self.adapters):
+            if busy and busy.parent.resolve().name == self.preferred_gpu and index != 0:
+                self.gpu_picker.current(index)
+                self.set_gpu(index)
+                break
+        self.gpu_enabled.set(prefs.get("intel") is True)
+        self.mini=tk.BooleanVar(value=prefs.get("minimized") is True)
+        self.close_min=tk.BooleanVar(value=prefs.get("close_min") is True)
         self.autorun_var=tk.BooleanVar()
         self.sync_autorun()
         self.rig_row(self.prefs)
@@ -996,13 +1156,13 @@ class Monitor:
         combo=ttk.Combobox(line,textvariable=self.theme,values=("Dark","Light"),width=8,state="readonly")
         combo.pack(side="left",padx=8)
         combo.bind("<<ComboboxSelected>>",self.change_preferences)
-        for label,var in (("Refresh interval (seconds)",self.interval),("Test cutoff (°C)",self.cutoff)):
+        for label,var in (("Refresh interval (seconds)",self.interval),("Maximum CPU temp (°C)",self.cutoff)):
             row=ttk.Frame(self.prefs)
             row.pack(fill="x",pady=3)
             ttk.Label(row,text=label,width=25).pack(side="left")
             ttk.Entry(row,textvariable=var,width=9).pack(side="left")
         ttk.Label(self.prefs,textvariable=self.cut_display).pack(anchor="w")
-        ttk.Button(self.prefs,text="Apply interval and cutoff",command=self.apply_numbers).pack(anchor="w",pady=4)
+        ttk.Button(self.prefs,text="Apply settings",command=self.apply_numbers).pack(anchor="w",pady=4)
         for label,var,cmd in (("Open at login",self.autorun_var,self.autorun),("Start minimized",self.mini,self.save),
                               ("Minimize when closing the window",self.close_min,self.save)):
             check=ttk.Checkbutton(self.prefs,text=label,variable=var,command=cmd)
@@ -1020,7 +1180,7 @@ class Monitor:
         ttk.Label(searchrow,text="Search startup apps").pack(side="left")
         self.login_search=tk.StringVar()
         ttk.Entry(searchrow,textvariable=self.login_search).pack(side="left",padx=8)
-        self.login_search.trace_add("write",lambda *_:self.load_startup())
+        self.login_search.trace_add("write",lambda *_:self.render_startup())
         self.startlist = ttk.Treeview(self.startup,columns=("enabled",),show="tree headings",selectmode="browse")
         self.startlist.heading("#0",text="Login application")
         self.startlist.heading("enabled",text="Startup")
@@ -1052,8 +1212,10 @@ class Monitor:
         self.fpsfile=tk.StringVar(value=prefs.get("fps_file",""))
         fields=(*PANELS,"GPU temperature","Game FPS")
         enabled=prefs.get("overlay_fields",["CPU usage","CPU temperature","Memory"])
+        if not isinstance(enabled, list):
+            enabled = ["CPU usage", "CPU temperature", "Memory"]
         self.hud_fields={k:tk.BooleanVar(value=k in enabled) for k in fields}
-        self.gpu_sensors=list(Path("/sys/class/drm").glob("card[0-9]*/device/hwmon/hwmon*/temp1_input"))
+
         ttk.Label(page,text="Desktop overlay",style="Title.TLabel").pack(anchor="w")
         self.hud_button=ttk.Button(page,text="Show overlay",command=self.toggle_overlay)
         self.hud_button.pack(anchor="w",pady=5)
@@ -1223,7 +1385,8 @@ class Monitor:
             if key=="Game FPS":
                 value=logged_fps(Path(self.fpsfile.get())) if self.fpsfile.get() else "Choose a game log"
             elif key=="GPU temperature":
-                temp=temperature(self.gpu_sensors)
+                asleep = self.busy and read(self.busy.parent/"power/runtime_status")=="suspended"
+                temp=None if asleep else temperature(self.gpu_sensors)
                 value=f"{temp:.0f} °C" if temp is not None else "Unavailable"
             else:
                 value=self.metrics[key].get().replace("\n","  ")
@@ -1238,7 +1401,7 @@ class Monitor:
     def rig_row(self,parent):
         row = ttk.Frame(parent)
         row.pack(fill="x",pady=4)
-        ttk.Label(row,text=f"{self.model}  ·  {CORES} threads  ·  {memory()[0]/2**30:.1f} GiB RAM  ·  {self.driver}",wraplength=560).pack(side="left",fill="x",expand=True)
+        ttk.Label(row,textvariable=self.rig_caption,wraplength=560).pack(side="left",fill="x",expand=True)
         ttk.Button(row,text="Rig details…",command=lambda:messagebox.showinfo("System specifications",rig_details(self.model,self.driver),parent=self.root)).pack(side="right")
 
     def panel_dialog(self):
@@ -1272,6 +1435,7 @@ class Monitor:
         self.update_gpu_mode()
         if save:
             self.save()
+            self.reschedule()
 
     def traffic(self,key,now,current):
         self.traffic_info=None
@@ -1304,7 +1468,7 @@ class Monitor:
                     raise ValueError("CPU critical limit unavailable.")
                 cutoff=float(self.cutoff.get())
                 if not 0<cutoff<=self.hardware_limit:
-                    raise ValueError(f"Choose a cutoff greater than zero and at most {self.hardware_limit:g} °C.")
+                    raise ValueError(f"Choose a temperature above zero and at most {self.hardware_limit:g} °C.")
         except ValueError as exc:
             messagebox.showerror("Settings",str(exc))
             return
@@ -1318,7 +1482,7 @@ class Monitor:
 
     def save(self):
         data=dict(theme=self.theme.get(),interval=self.period, panels=[k for k,v in self.panels.items() if v.get()],
-                  intel=self.gpu_enabled.get(),cutoff=self.limit,minimized=self.mini.get(),close_min=self.close_min.get())
+                  intel=self.gpu_enabled.get(),gpu_device=self.preferred_gpu,cutoff=self.limit,minimized=self.mini.get(),close_min=self.close_min.get())
         data.update(overlay_key=self.keyname,overlay_position=self.overlay_pos,
                     overlay_fields=[k for k,v in self.hud_fields.items() if v.get()],fps_file=self.fpsfile.get())
         try:
@@ -1401,6 +1565,10 @@ class Monitor:
         if only_changes and current==getattr(self,"entries",None):
             return
         self.entries=current
+        self.render_startup()
+
+    def render_startup(self):
+        current = getattr(self, "entries", {})
         selected=self.startlist.selection()
         self.autorun_var.set(bool(current.get("desk-monitor.desktop",(None,None,False))[2]))
         self.sync_mini()
@@ -1408,7 +1576,7 @@ class Monitor:
             arrow=(" ▼" if self.login_reverse else " ▲") if i==self.login_col else ""
             self.startlist.heading(key,text=label+arrow,command=lambda i=i:self.sort_login(i))
         self.startlist.delete(*self.startlist.get_children())
-        for key,(path,name,enabled) in sorted(self.entries.items(),key=lambda x: (x[1][2] if self.login_col else False,x[1][1].casefold()),reverse=self.login_reverse):
+        for key,(path,name,enabled) in sorted(current.items(),key=lambda x: (x[1][2] if self.login_col else False,x[1][1].casefold()),reverse=self.login_reverse):
             if self.login_search.get().casefold() not in name.casefold():
                 continue
             self.startlist.insert("","end",iid=key,text=name,image=self.row_icons.get(name,desktop_fields(path).get("icon")),values=("Enabled" if enabled else "Disabled",))
@@ -1495,8 +1663,8 @@ class Monitor:
 
     def apply_theme(self):
         dark = self.theme.get()=="Dark"
-        bg,card,ink,muted,accent,selection = (("#182023","#212c30","#e2eeec","#b1c5c2","#80cbb8","#344d4b") if dark else
-            ("#edf1f5","#ffffff","#182d42","#465b6f","#146252","#b9dcd3"))
+        bg,card,ink,muted,accent,selection = (("#171f27","#202c36","#edf4f8","#bacad5","#80d5be","#2f514f") if dark else
+            ("#eff3f6","#ffffff","#172c3d","#455b6e","#126353","#c0e3da"))
         style = ttk.Style()
         style.theme_use("clam")
         style.configure(".",background=bg,foreground=ink,fieldbackground=card,bordercolor=bg,lightcolor=bg,darkcolor=bg,font=("Sans",10))
@@ -1507,11 +1675,16 @@ class Monitor:
             self.scroll_states_set=True
         style.configure("TCheckbutton",background=bg,foreground=ink,indicatorbackground=card,indicatorforeground=ink)
         style.map("TCheckbutton",indicatorbackground=[("selected",accent),("active",selection)],indicatorforeground=[("selected",bg)])
-        style.configure("Card.TFrame",background=card)
-        style.configure("Card.TLabel",background=card,foreground=muted)
-        style.configure("Metric.TLabel",background=card,foreground=ink,font=("Sans",16,"bold"))
         style.configure("Title.TLabel",font=("Sans",14,"bold"))
-        style.configure("TNotebook.Tab",padding=(13,7))
+        style.configure("Muted.TLabel",foreground=muted)
+        style.configure("Reading.TLabel",foreground=ink,font=("Sans",12,"bold"))
+        style.configure("Start.TButton",padding=(12,6),font=("Sans",10,"bold"))
+        style.map("Start.TButton",background=[("disabled",card),("pressed",selection),("active",selection),("!disabled",accent)],
+                  foreground=[("disabled",muted),("pressed",ink),("active",ink),("!disabled",bg)])
+        style.configure("TNotebook.Tab",padding=(12,8))
+        style.map("TNotebook.Tab",padding=[("selected",(12,8))],
+                  lightcolor=[("selected",selection),("!selected",bg)],
+                  darkcolor=[("selected",selection),("!selected",bg)])
         style.configure("Treeview",background=card,fieldbackground=card,foreground=ink,rowheight=27)
         thumb,hover,pressed=("#546575","#72899a","#8dbcae") if dark else ("#adbdc5","#879fa9","#578879")
         for orient in ("Vertical","Horizontal"):
@@ -1527,6 +1700,8 @@ class Monitor:
         style.configure("Treeview.Heading",padding=5,font=("Sans",10,"bold"))
         for widget in ("TButton","TCheckbutton","Treeview.Heading","TNotebook.Tab"):
             style.map(widget,background=[("selected",card),("pressed",selection),("active",selection)],foreground=[("active",ink)])
+        style.map("TButton", foreground=[("disabled","#7b8a97" if dark else "#647789"),("!disabled",ink)],
+                  bordercolor=[("disabled",card),("active",accent)])
         style.map("Treeview",background=[("selected",selection)],foreground=[("selected",ink)])
         style.map("TCombobox",fieldbackground=[("readonly",card)],foreground=[("readonly",ink)])
         self.root.option_add("*TCombobox*Listbox.background",card)
@@ -1539,7 +1714,8 @@ class Monitor:
             style.configure(widget,fieldbackground=card,selectbackground=selection,selectforeground=ink)
             style.map(widget,fieldbackground=[("disabled",bg),("readonly",card),("!disabled",card)],
                       foreground=[("disabled",muted),("!disabled",ink)],bordercolor=[("focus",accent),("!focus",edge)])
-        style.map("TNotebook.Tab",background=[("selected",card),("active",selection),("!selected",bg)],
+        style.map("TNotebook.Tab",background=[("selected",selection),("active",card),("!selected",bg)],
+                  bordercolor=[("selected",selection),("!selected",bg)],
                   foreground=[("selected",ink),("!selected",muted)])
         for opt,color in (("background",bg),("foreground",ink),("selectBackground",selection),
                           ("selectForeground",ink),("activeBackground",selection),("activeForeground",ink),
@@ -1549,9 +1725,15 @@ class Monitor:
             self.root.option_add("*TCombobox*Listbox."+opt,color)
         self.refresh_dialog_colors(self.root,bg,card,ink,selection)
 
-        self.chart_colors=dict(bg=bg,card=card,ink=ink,selected=selection,hover="#2e403f" if dark else "#d8e5ec",
-                               grid="#334146" if dark else "#c2ceda",edge="#536c71" if dark else "#697f94",
-                               line="#83b9e9" if dark else "#386d9e",fill="#273d50" if dark else "#dce9f4")
+        self.chart_colors=dict(bg=bg,card=card,ink=ink,selected=selection,hover="#283d46" if dark else "#d9e5ed",
+                               grid="#344652" if dark else "#c9d5de",edge="#5d7788" if dark else "#718799",
+                               line="#8ac4ff" if dark else "#2369a4",fill="#253f58" if dark else "#dcecf9")
+        self.traces = {
+            "CPU usage": ("#69d6bf","#1d443f") if dark else ("#007361","#d2ebe6"),
+            "Graphics": ("#c2a3f5","#3c3455") if dark else ("#7140a7","#eee5f9"),
+            "CPU temperature": ("#f5b574","#513e34") if dark else ("#a85413","#f7e6d9"),
+            "Network": ("#ef96b5","#4d3042") if dark else ("#a43567","#f7e2ec"),
+        }
         for name in self.cards:self.paint_row(name)
         self.composition.configure(bg=selection)
         self.draw_performance()
@@ -1560,7 +1742,7 @@ class Monitor:
         self.accent = accent
         if self.overlay:
             self.hud_label.configure(bg=card,fg=ink)
-        style.map("TCheckbutton",foreground=[("disabled", "#65717b" if dark else "#89949a"),("active",ink)])
+        style.map("TCheckbutton",foreground=[("disabled", "#7b8a97" if dark else "#647789"),("active",ink)])
         for canvas,samples in self.graphs.values():
             canvas.configure(bg=card)
             if canvas.winfo_ismapped():
@@ -1600,6 +1782,11 @@ class Monitor:
 
     def set_gpu(self,index):
         self.gpu_label,self.driver,self.busy,self.clock = self.adapters[index]
+        self.gpu_sensors = list(self.busy.parent.glob("hwmon/hwmon*/temp1_input")) if self.busy else []
+        self.rig_caption.set(f"{self.model}  ·  {CORES} threads  ·  {self.ram_total/2**30:.1f} GiB RAM  ·  {self.driver}")
+        self.gpu_sample_time = None
+        self.gpu_sample_value = None
+        self.gpu_asleep = False
         pmu = None
         if self.driver == "i915" and self.busy:
             device = self.busy.parent.resolve().name
@@ -1621,12 +1808,27 @@ class Monitor:
         self.graphs["Benchmark GPU"][1].clear()
         self.detail_data.pop("Graphics",None)
         self.gpu_enabled.set(True)
+        self.preferred_gpu = self.busy.parent.resolve().name if self.busy else ""
         self.update_gpu_mode()
+        self.save()
         self.reschedule()
 
-    def gpu_reading(self,now):
-        if self.busy and read(self.busy.parent/"power/runtime_status")=="suspended":
+    def gpu_reading(self, now):
+        # The dashboard, benchmark and overlay share one sample per tick.
+        if now != self.gpu_sample_time:
+            self.gpu_sample_value = self.read_gpu_counter(now)
+            self.gpu_sample_time = now
+        return self.gpu_sample_value
+
+    def read_gpu_counter(self,now):
+        self.client_reading = False
+        self.gpu_asleep = bool(self.busy and read(self.busy.parent/"power/runtime_status")=="suspended")
+        if self.gpu_asleep:
+            self.nv_percent = None
+            self.intel.stop()
             return None
+        if self.driver in ("i915", "xe") and not self.intel.detail:
+            self.update_gpu_mode()
         self.intel.sample_counter(now)
         raw=read(self.busy) if self.busy else ""
         if raw.isdigit() and int(raw)<=100:return int(raw)
@@ -1634,9 +1836,8 @@ class Monitor:
             result=self.nvidia.sample(now)
             if result:
                 lines=(result[1] or "").strip().splitlines()
-                self.nv_percent=int(lines[0]) if lines and lines[0].isdigit() else None
+                self.nv_percent=int(lines[0]) if lines and lines[0].isdigit() and int(lines[0])<=100 else None
             return self.nv_percent
-        self.client_reading=False
         if self.intel.percent is None and self.driver in ("i915","xe") and self.intel.detail and not self.intel.detail.startswith("Waiting"):
             value=self.client_meter.reading(now)
             self.client_reading=value is not None
@@ -1644,7 +1845,11 @@ class Monitor:
         return self.intel.percent
 
     def update_gpu_mode(self):
-        if self.driver in ("i915","xe") and ((self.tabs.select()==str(self.tests) and self.root.state()=="normal") or (self.overlay and self.hud_fields["Graphics"].get()) or (self.gpu_enabled.get() and self.panels["Graphics"].get() and self.tabs.select()==str(self.home) and self.root.state()=="normal")):
+        visible = self.tabs.select() if self.root.state()=="normal" else ""
+        wants_gpu = (visible == str(self.tests) or
+                     (self.overlay and self.hud_fields["Graphics"].get()) or
+                     (visible == str(self.home) and self.gpu_enabled.get() and self.panels["Graphics"].get()))
+        if self.driver in ("i915","xe") and wants_gpu and read(self.busy.parent/"power/runtime_status")!="suspended":
             self.intel.start()
         else:
             self.intel.stop()
@@ -1683,41 +1888,66 @@ class Monitor:
             self.hover_index = idx
 
     def draw_rows(self):
-        term=self.search.get().casefold()
-        groups={}
+        term = self.search.get().casefold()
+        groups = {}
         for row in self.rows:
-            key,title=self.identities.get(row[-1],(row[0],row[0]))
-            groups.setdefault((key,title),[]).append(row)
-        groups_to_show=[]
-        for (key,title),members in groups.items():
+            key, title = self.identities.get(row[-1], (row[0], row[0]))
+            groups.setdefault((key, title), []).append(row)
+        visible = []
+        for (key, title), members in groups.items():
             if term and term not in title.casefold() and not any(term in row[0].casefold() for row in members):
                 continue
-            totals=[sum(r[i] for r in members if r[i]>=0) if any(r[i]>=0 for r in members) else -1 for i in (1,2,3,4)]
-            groups_to_show.append(((title,*totals),key,members))
-        groups_to_show.sort(key=lambda g:g[0][0].casefold() if self.sortkey==0 else g[0][self.sortkey],reverse=self.reverse)
-        live=set()
-        def put(parent,iid,index,name,values,icon):
-            live.add(iid)
-            values=tuple(f"{v:.1f}" if v>=0 else "—" for v in values)
-            if self.tree.exists(iid):
-                self.tree.item(iid,text=name,values=values,image=icon)
-                self.tree.move(iid,parent,index)
+            if len(members) == 1:
+                summary = members[0][:5]
             else:
-                self.tree.insert(parent,index,iid=iid,text=name,values=values,image=icon)
-        for i,(summary,key,members) in enumerate(groups_to_show):
-            icon=self.row_icons.get(summary[0])
-            if len(members)==1:
-                name,cpu,ram,disk,net,pid=members[0]
-                put("",str(pid),i,name,(cpu,ram,disk,net),icon)
+                totals = []
+                for column in range(1, 5):
+                    known = [row[column] for row in members if row[column] >= 0]
+                    totals.append(sum(known) if known else -1)
+                summary = (f"{title} ({len(members)})", *totals)
+            visible.append((summary, key, title, members))
+
+        def sort_value(row):
+            return row[0].casefold() if self.sortkey == 0 else row[self.sortkey]
+
+        visible.sort(key=lambda group: sort_value(group[0]), reverse=self.reverse)
+        live = {}
+        order = {"": []}
+
+        def put(parent, iid, row, icon):
+            order[parent].append(iid)
+            previous = self.tree_nodes.get(iid)
+            current = (row, icon)
+            live[iid] = current
+            if previous == current:
+                return
+            values = tuple(f"{v:.1f}" if v >= 0 else "—" for v in row[1:5])
+            if previous is None:
+                self.tree.insert(parent, "end", iid=iid, text=row[0], values=values, image=icon)
+            else:
+                self.tree.item(iid, text=row[0], values=values, image=icon)
+
+        for summary, key, title, members in visible:
+            icon = self.row_icons.get(title)
+            if len(members) == 1:
+                put("", str(members[0][-1]), summary, icon)
                 continue
-            gid="app:"+key
-            put("",gid,i,f"{summary[0]} ({len(members)})",summary[1:],icon)
-            for j,row in enumerate(sorted(members,key=lambda r:r[self.sortkey],reverse=self.reverse)):
-                put(gid,str(row[-1]),j,row[0],row[1:5],icon)
-        for iid in self.tree_nodes-live:
-            if self.tree.exists(iid):
-                self.tree.delete(iid)
-        self.tree_nodes=live
+            gid = "app:" + key
+            put("", gid, summary, icon)
+            order[gid] = []
+            for row in sorted(members, key=sort_value, reverse=self.reverse):
+                put(gid, str(row[-1]), row[:5], icon)
+
+        # Reparent survivors before deleting a group that shrank to one.
+        # Batch a changed ordering into one Tk call per affected parent.
+        for parent, children in order.items():
+            if self.tree_order.get(parent) != children:
+                self.tree.set_children(parent, *children)
+        obsolete = self.tree_nodes.keys() - live.keys()
+        if obsolete:
+            self.tree.delete(*obsolete)
+        self.tree_nodes = live
+        self.tree_order = order
 
     def popup(self,menu,event):
         menu.configure(bg=self.card_color,fg=self.ink_color,activebackground=self.accent,
@@ -1798,17 +2028,18 @@ class Monitor:
         ids={}
         for pid,(name,birth,ticks,rss,io) in current.items():
             prev = self.previous.get(pid)
-            if prev and prev[1]==birth and pid in self.identities:
+            if prev and prev[:2]==(name,birth) and pid in self.identities:
                 ids[pid]=self.identities[pid]
             else:
                 try:
-                    exe=os.readlink(f"/proc/{pid}/exe")
+                    exe=os.readlink(f"/proc/{pid}/exe".encode()).decode(errors="replace")
                     title=Path(exe).name
                     key=exe
                     if title.startswith(("python","bash","sh","java","electron")):
-                        args=Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                        with open(f"/proc/{pid}/cmdline", "rb") as command:
+                            args=command.read(8192).split(b"\0",2)
                         if len(args)>1 and args[1] and not args[1].startswith(b"-"):
-                            script=os.fsdecode(args[1])
+                            script=args[1].decode(errors="replace")
                             key+=":"+script
                             title=Path(script).name
                     if name == "Desk Monitor" and title in ("deskmonitor.py", "desk-monitor"):
@@ -1848,8 +2079,8 @@ class Monitor:
                 value=f"{number:.2f} / {maximum:.2f} GiB   ({ratio:.0%})"
                 details=f"In use   {number:.2f} GiB        Available   {avail/2**30:.2f} GiB"
                 if name==self.detail_key and home:
-                    fields=dict(x.split(":",1) for x in read("/proc/meminfo").splitlines())
-                    def mib(k):return int(fields.get(k,"0").split()[0])/1024
+                    def mib(k):
+                        return self.mem_fields.get(k, 0)/MiB
                     details+=f"\nCached   {mib('Cached'):.0f} MiB        Buffers   {mib('Buffers'):.0f} MiB\nCommitted   {mib('Committed_AS')/1024:.2f} GiB        Shared   {mib('Shmem'):.0f} MiB"
             elif name=="CPU temperature":
                 number=temp
@@ -1858,8 +2089,10 @@ class Monitor:
                 details=f"{self.model}\n{self.limit_text()}   ·   {len(self.paths)} temperature channels"
             elif name=="Graphics":
                 number=self.gpu_reading(now)
-                clock=read(self.clock) if self.clock else ""
+                clock=read(self.clock) if self.clock and not self.gpu_asleep else ""
                 value=f"{number:.0f}% utilization" if number is not None else "Utilization unavailable"
+                if self.gpu_asleep:
+                    value = "GPU suspended"
                 details=f"{self.gpu_label}   ·   Driver {self.driver}"
                 if clock.isdigit():
                     details+=f"   ·   Clock {clock} MHz"
@@ -1872,9 +2105,8 @@ class Monitor:
                 value=f"{space.free/2**30:.1f} GiB free"
                 details=f"Used   {number:.1f} GiB        Capacity   {maximum:.1f} GiB\nHome directory   {Path.home()}"
             elif name=="Swap":
-                info=dict(line.split(":",1) for line in read("/proc/meminfo").splitlines())
-                capacity=int(info["SwapTotal"].split()[0])/1024
-                free=int(info["SwapFree"].split()[0])/1024
+                capacity=self.mem_fields.get("SwapTotal",0)/MiB
+                free=self.mem_fields.get("SwapFree",0)/MiB
                 number=capacity-free
                 maximum,unit=capacity,"MiB"
                 value=f"{number:.0f} / {capacity:.0f} MiB"
@@ -1890,7 +2122,8 @@ class Monitor:
                 if net:
                     maximum=max([1024,number or 0]+[v for t,v in self.history60[name] if v is not None and now-t<=60])
                     unit="B/s"
-            self.metrics[name].set(value)
+            if self.metrics[name].get() != value:
+                self.metrics[name].set(value)
             if home and var.get():
                 if name in ("Memory","Storage · home volume","Swap"):
                     summary=f"{100*number/maximum:.0f}%" if maximum else "Off"
@@ -1898,7 +2131,9 @@ class Monitor:
                     summary=rate(number) if number is not None else "—"
                 else:
                     summary=f"{number:.0f}{unit}" if number is not None else "—"
-                self.cards[name].configure(text=f"{self.short(name)}   {summary}")
+                text = f"{self.short(name)}   {summary}"
+                if self.cards[name]["text"] != text:
+                    self.cards[name].configure(text=text)
                 self.detail_data[name]=details,maximum,unit,ratio
                 self.history60[name].append((now,number))
         if home:self.draw_performance()
@@ -1913,7 +2148,7 @@ class Monitor:
         charts.pack(side="right",fill="both",expand=True)
         self.mode = tk.StringVar(value=MODES[0])
         self.level = tk.StringVar(value=LEVELS[0])
-        self.duration = tk.StringVar(value="15")
+        self.duration = tk.StringVar(value="15s")
         self.controls = []
         for name,var,choices in (("Workload",self.mode,MODES),("Intensity",self.level,LEVELS),
                                  ("Duration (s, m or h)",self.duration,("15s","30s","1m","5m","30m","1h"))):
@@ -1921,10 +2156,10 @@ class Monitor:
             line.pack(fill="x",pady=3)
             ttk.Label(line,text=name).pack(anchor="w")
             box = ttk.Combobox(line,textvariable=var,values=choices,state="normal" if var is self.duration else "readonly",width=20)
-            box.pack(anchor="w")
+            box.pack(fill="x")
             self.controls.append(box)
         self.profile = tk.StringVar()
-        self.profile_label=ttk.Label(f,textvariable=self.profile,wraplength=220)
+        self.profile_label=ttk.Label(f,textvariable=self.profile,style="Muted.TLabel",wraplength=252)
         self.profile_label.pack(anchor="w",pady=5)
         for var in (self.mode,self.level):
             var.trace_add("write",lambda *_: self.describe())
@@ -1935,8 +2170,10 @@ class Monitor:
         self.help_mark(temp_row,"The benchmark stops when a CPU sensor reads this temperature. Change Max Temp in Settings, up to the CPU driver’s critical limit.").pack(side="left",padx=5)
         actions = ttk.Frame(f)
         actions.pack(fill="x",pady=4)
-        self.start_btn = ttk.Button(actions,text="Start benchmark",command=self.start)
+        self.start_btn = ttk.Button(actions,text="Start benchmark",style="Start.TButton",command=self.start)
         self.start_btn.pack(side="left")
+        if self.limit is None:
+            self.start_btn.configure(state="disabled")
         self.stop_btn = ttk.Button(actions,text="Stop",state="disabled",command=lambda:self.stop("Stopped by user"))
         self.stop_btn.pack(side="left",padx=6)
         self.live = tk.StringVar()
@@ -1947,9 +2184,10 @@ class Monitor:
             panel.pack(fill="both",expand=True,pady=3)
             label=tk.StringVar(value=device+" usage")
             self.chart_values[device]=label
-            ttk.Label(panel,textvariable=label).pack(anchor="w")
-            ttk.Label(panel,text="60 seconds",font=("Sans",9)).pack(side="bottom",anchor="w")
+            ttk.Label(panel,textvariable=label,font=("Sans",10,"bold")).pack(anchor="w")
+            self.time_axis(panel).pack(side="bottom",fill="x")
             canvas=tk.Canvas(panel,height=140,width=180,highlightthickness=0)
+            canvas.resource = "CPU usage" if device=="CPU" else "Graphics"
             canvas.pack(fill="both",expand=True)
             samples=deque(maxlen=260)
             self.graphs["Benchmark "+device]=(canvas,samples)
@@ -1957,9 +2195,9 @@ class Monitor:
                         self.draw_timeline(event.widget,series,100,"%") if self.chart_colors else None)
         self.progress = ttk.Progressbar(f,maximum=100)
         self.progress.pack(fill="x")
-        self.status = tk.StringVar(value="Ready")
-        ttk.Label(f,textvariable=self.status,wraplength=220).pack(anchor="w",pady=5)
-        ttk.Button(f,text="Benchmark results…",command=self.show_results).pack(fill="x",pady=3,before=self.profile_label)
+        self.status = tk.StringVar(value="Ready" if self.limit else "The CPU driver doesn’t report a critical temperature. Benchmarks are disabled.")
+        ttk.Label(f,textvariable=self.status,wraplength=248).pack(anchor="w",pady=5)
+        ttk.Button(f,text="View results…",command=self.show_results).pack(fill="x",pady=3,before=self.profile_label)
         self.results_window=None
         self.session_results=[]
 
@@ -2003,9 +2241,9 @@ class Monitor:
         entry.pack(fill="x")
         area=ttk.Frame(body)
         area.pack(fill="both",expand=True,pady=8)
-        columns=("Date","Workload","Intensity","Time","Peak","Outcome")
+        columns=("Date","Workload","Intensity","Target","Peak","Outcome")
         tree=ttk.Treeview(area,columns=columns,show="headings",height=10,selectmode="browse")
-        for col,width in zip(columns,(144,86,70,58,62,145)):
+        for col,width in zip(columns,(165,104,82,78,70,180)):
             tree.heading(col,text=col)
             tree.column(col,width=width,minwidth=40)
         bar=ttk.Scrollbar(area,command=tree.yview)
@@ -2065,10 +2303,10 @@ class Monitor:
         workers,size,duty = self.settings()
         parts = []
         if workers:
-            parts.append(f"{workers} SHA-256 worker(s)")
+            parts.append(f"{workers} SHA-256 " + ("worker" if workers == 1 else "workers"))
         if size:
             parts.append(f"{size//MiB} MiB memory working set")
-        self.profile.set(" + ".join(parts)+f" · {duty:.0%} target duty per worker")
+        self.profile.set(" + ".join(parts)+f" · {duty:.0%} load target")
 
     def start(self):
         if self.jobs:
@@ -2078,7 +2316,8 @@ class Monitor:
             self.status.set("Test requires a readable CPU temperature and critical limit, with temperature below the limit.")
             return
         workers,size,duty = self.settings()
-        if memory()[1] < size + workers * 8*MiB + 256*MiB:
+        block_size = ((8 if duty == 1 else 1) * MiB) if workers else 0
+        if memory()[1] < size + block_size + 256*MiB:
             self.status.set("Insufficient available RAM for this profile and its reserve.")
             return
         try:
@@ -2086,14 +2325,21 @@ class Monitor:
         except ValueError as exc:
             self.status.set(str(exc))
             return
+        # SHA-256 only reads its input. All workers can share the same bytes.
+        try:
+            cpu_block = b"\xa5" * block_size
+        except MemoryError:
+            self.status.set("Unable to allocate the benchmark buffer.")
+            return
         self.event = threading.Event()
+        self.stopped_at = None
         self.reason = ""
         self.began = time.monotonic()
         self.peak = temp
         self.finished = {}
         self.progress["value"] = 0
         for kind in ["CPU"]*workers+(["Memory"] if size else []):
-            job = threading.Thread(target=workload,args=(kind,size,duty,self.began+self.seconds,self.event,self.log),daemon=True)
+            job = threading.Thread(target=workload,args=(kind,size,duty,self.began+self.seconds,self.event,self.log,cpu_block),daemon=True)
             try:
                 job.start()
             except RuntimeError:
@@ -2115,6 +2361,7 @@ class Monitor:
     def stop(self, reason):
         if not self.reason:
             self.reason = reason
+            self.stopped_at = time.monotonic()
         self.event.set()
 
     def test_tick(self, now, temp, avail):
@@ -2124,7 +2371,7 @@ class Monitor:
             self.stop("Low available memory")
         if temp is not None:
             self.peak = max(self.peak,temp)
-        elapsed = max(.001,now-self.began)
+        elapsed = max(.001,(self.stopped_at or now)-self.began)
         self.progress["value"] = min(100,100*elapsed/self.seconds)
         self.status.set(self.reason or f"Running · {max(0,self.seconds-int(elapsed))} s left")
         if any(j.is_alive() for j in self.jobs):
@@ -2137,8 +2384,12 @@ class Monitor:
             self.finished[kind] = self.finished.get(kind,0)+count
             if error:
                 self.reason = error
-        score = " · ".join(f"{k} {v/min(self.seconds,elapsed):.1f} MiB/s" for k,v in self.finished.items())
-        outcome = self.reason or score
+        if self.reason:
+            score = f"Stopped after {min(elapsed, self.seconds):.1f} s"
+            outcome = self.reason
+        else:
+            score = " · ".join(f"{k} {self.finished[k]/self.seconds:.1f} MiB/s" for k in sorted(self.finished))
+            outcome = score
         self.status.set(outcome + f" · peak {self.peak:.0f} °C")
         self.record_result((time.strftime("%Y-%m-%d %H:%M:%S"),self.mode.get(),self.level.get(),
                             self.seconds,self.peak,self.reason or "Completed",score))
@@ -2155,7 +2406,9 @@ class Monitor:
             return home and self.panels[key].get() or self.overlay and self.hud_fields[key].get()
         testing=tab==str(self.tests) or bool(self.jobs)
         temp=temperature(self.paths) if testing or needs("CPU temperature") else None
-        total,avail=memory() if testing or needs("Memory") else (0,0)
+        self.mem_fields = memory_info() if testing or needs("Memory") or needs("Swap") else {}
+        total = self.mem_fields.get("MemTotal", 0)
+        avail = self.mem_fields.get("MemAvailable", 0)
         cpu="Sampling…"
         if tab==str(self.tests) or needs("CPU usage"):
             sample=cpu_sample()
@@ -2179,11 +2432,11 @@ class Monitor:
                 self.chart_values[name].set(f"{name} usage   {value:.0f}%" if value is not None else f"{name} usage   —")
                 self.plot("Benchmark "+name,value)
             heat = f"{temp:.0f} °C" if temp is not None else "sensor unavailable"
-            self.live.set(f"CPU {cpu}     CPU temperature {heat}     RAM available {avail/2**30:.2f} GiB")
+            self.live.set(f"CPU   {cpu}    ·    {heat}\nAvailable RAM   {avail/2**30:.2f} GiB")
         if self.jobs:
             self.test_tick(now,temp,avail)
         self.timer=None
-        if self.jobs or self.overlay or tab in (str(self.home),str(self.procs),str(self.tests),str(self.startup)):
+        if self.jobs or self.overlay or (home and self.detail_key is not None) or tab in (str(self.procs),str(self.tests),str(self.startup)):
             delay=350 if self.jobs else 2000 if tab==str(self.startup) else round(self.period*1000)
             self.timer=self.root.after(delay,self.tick)
 
@@ -2192,6 +2445,8 @@ class Monitor:
             self.hotkey.close()
         if self.jobs:
             self.event.set()
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
         self.intel.stop()
         self.root.destroy()
 
@@ -2202,8 +2457,11 @@ if __name__ == "__main__":
             task_name.write("Desk Monitor")
     except OSError:
         pass
+    if sys.argv[1:2] == ["--render-icons"]:
+        render_icons(sys.argv[2:])
+        sys.exit(0)
     if "--version" in sys.argv:
-        print("Desk Monitor 1.0")
+        print("Desk Monitor 1.1 RC 1")
         sys.exit(0)
     if "--install" in sys.argv:
         install()
